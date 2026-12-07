@@ -61,41 +61,4 @@ jobs:
           name: StripCameraSmoke
           path: ${{ runner.temp }}/strip-camera-package/StripCameraSmoke.ipa
           if-no-files-found: error
-          retention-days: 7'@
-Set-Content -LiteralPath 'ios-camera-smoke/project.yml' -Encoding utf8 -NoNewline -Value @'
-name: StripCameraSmoke
-options:
-  deploymentTarget:
-    iOS: "15.0"
-targets:
-  StripCameraSmoke:
-    type: application
-    platform: iOS
-    sources:
-      - CameraSmokeApp.swift
-      - ../frontend/uni_modules/strip-exposure/utssdk/app-ios/IOSStripCamera.swift
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: org.stripcamera.smoke
-        TARGETED_DEVICE_FAMILY: "1"
-        SWIFT_VERSION: "5.0"
-    info:
-      path: .generated/Info.plist
-      properties:
-        CFBundleDisplayName: 试纸相机测试
-        CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "1"
-        NSCameraUsageDescription: 用于测试试纸单拍和包围曝光
-        UIApplicationSceneManifest:
-          UIApplicationSupportsMultipleScenes: false
-          UISceneConfigurations: {}
-        UILaunchScreen: {}
-        UISupportedInterfaceOrientations:
-          - UIInterfaceOrientationPortrait'@
-@'
-from pathlib import Path
-from zipfile import ZIP_DEFLATED, ZipFile
-paths = ["ios-camera-smoke/README.md","ios-camera-smoke/CameraSmokeApp.swift","ios-camera-smoke/project.yml","frontend/uni_modules/strip-exposure/utssdk/app-ios/IOSStripCamera.swift",".github/workflows/ios-camera-smoke.yml"]
-with ZipFile('dist/StripCameraSmoke-GitHub-source.zip', 'w', ZIP_DEFLATED) as archive:
-    for path in paths:
-        archive.write(path, path)
+          retention-days: 7
