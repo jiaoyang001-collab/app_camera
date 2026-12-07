@@ -46,7 +46,7 @@ jobs:
 
           app="$RUNNER_TEMP/strip-camera-build/Build/Products/Release-iphoneos/StripCameraSmoke.app"
           test -f "$app/Info.plist"
-          lipo -verify_arch arm64 "$app/StripCameraSmoke"
+          lipo "$app/StripCameraSmoke" -verify_arch arm64
 
           package="$RUNNER_TEMP/strip-camera-package"
           mkdir -p "$package/Payload"
