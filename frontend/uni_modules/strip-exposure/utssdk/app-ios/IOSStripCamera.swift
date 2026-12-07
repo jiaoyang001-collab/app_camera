@@ -5,8 +5,65 @@ import UIKit
 
 public final class IOSStripCamera: UIViewController, AVCapturePhotoCaptureDelegate {
     private static var active: IOSStripCamera?
+    private static let evStep: Float = 0.5
+    private static let maxPhotos = 10
+    private static let maxPixels = 5_000_000.0
+
+    private struct Settings: Decodable {
+        let cameraId: String
+        let stepEv: Float
+        let zeroCount: Int
+        let negativeCount: Int?
+        let positiveCount: Int?
+        let negativeStep: Int?
+        let positiveStep: Int?
+    }
+
+    private struct Group {
+        let bias: Float
+        let targetCount: Int
+        var photos: [[String: Any]] = []
+        var issues: [String] = []
+
+        var payload: [String: Any] {
+            ["requestedEv": bias, "targetCount": targetCount, "photos": photos, "issues": issues]
+        }
+    }
+
+    private static func backCamera() -> AVCaptureDevice? {
+        AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+    }
+
+    private static func limits(for camera: AVCaptureDevice) -> (min: Int, max: Int) {
+        guard camera.isExposureModeSupported(.continuousAutoExposure) else { return (0, 0) }
+        return (
+            min(0, Int(ceil(camera.minExposureTargetBias / evStep))),
+            max(0, Int(floor(camera.maxExposureTargetBias / evStep)))
+        )
+    }
+
+    public static func exposureCapabilities() -> String {
+        guard let camera = backCamera() else { return encode(["error": "没有可用的后置相机"]) }
+        let range = limits(for: camera)
+        return encode([
+            "cameraId": camera.uniqueID, "minStep": range.min, "maxStep": range.max,
+            "stepEv": evStep, "maxPhotos": maxPhotos, "selectionStep": true
+        ])
+    }
+
+    public static func openConfigured(_ bracket: Bool, _ settings: String, _ callback: @escaping (String) -> Void) {
+        guard let config = try? JSONDecoder().decode(Settings.self, from: Data(settings.utf8)) else {
+            callback(encode(["error": "拍摄设置无效"]))
+            return
+        }
+        present(bracket, settings: config, callback)
+    }
 
     public static func open(_ bracket: Bool, _ callback: @escaping (String) -> Void) {
+        present(bracket, settings: nil, callback)
+    }
+
+    private static func present(_ bracket: Bool, settings: Settings?, _ callback: @escaping (String) -> Void) {
         DispatchQueue.main.async {
             guard active == nil else {
                 callback(encode(["error": "相机已打开"]))
@@ -22,7 +79,7 @@ public final class IOSStripCamera: UIViewController, AVCapturePhotoCaptureDelega
                 return
             }
             while let shown = presenter.presentedViewController { presenter = shown }
-            let controller = IOSStripCamera(bracket: bracket, callback: callback)
+            let controller = IOSStripCamera(bracket: bracket, configuredSettings: settings, callback: callback)
             active = controller
             controller.modalPresentationStyle = .fullScreen
             presenter.present(controller, animated: true)
@@ -58,6 +115,12 @@ public final class IOSStripCamera: UIViewController, AVCapturePhotoCaptureDelega
     }
 
     private let bracket: Bool
+    private let configuredSettings: Settings?
+    private var groups: [Group] = []
+    private var groupIndex = 0
+    private var groupAttempts = 0
+    private var shotBias: Float?
+    private var shotSaved = false
     private let callback: (String) -> Void
     private let queue = DispatchQueue(label: "strip-camera")
     private let session = AVCaptureSession()
@@ -83,8 +146,9 @@ public final class IOSStripCamera: UIViewController, AVCapturePhotoCaptureDelega
     private let shutter = UIButton(type: .system)
     private let hint = UILabel()
 
-    private init(bracket: Bool, callback: @escaping (String) -> Void) {
+    private init(bracket: Bool, configuredSettings: Settings?, callback: @escaping (String) -> Void) {
         self.bracket = bracket
+        self.configuredSettings = configuredSettings
         self.callback = callback
         super.init(nibName: nil, bundle: nil)
     }
@@ -222,10 +286,13 @@ public final class IOSStripCamera: UIViewController, AVCapturePhotoCaptureDelega
 
     private func configure() {
         guard !finished else { return }
-        guard let back = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
+        guard let back = Self.backCamera(),
               let input = try? AVCaptureDeviceInput(device: back) else {
             finish(error: "没有可用的后置相机")
             return
+        }
+        if let configuredSettings = configuredSettings {
+            guard prepareGroups(configuredSettings, camera: back) else { return }
         }
         session.beginConfiguration()
         if session.canSetSessionPreset(.photo) { session.sessionPreset = .photo }
@@ -303,6 +370,10 @@ public final class IOSStripCamera: UIViewController, AVCapturePhotoCaptureDelega
             if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
             device.unlockForConfiguration()
         }
+        if configuredSettings != nil {
+            startGroup()
+            return
+        }
         var biases: [Float] = [0]
         if bracket && output.maxBracketedCapturePhotoCount > 1 {
             for requested in [Float(-1), Float(1)] {
@@ -313,6 +384,133 @@ public final class IOSStripCamera: UIViewController, AVCapturePhotoCaptureDelega
             }
         }
         capture(biases)
+    }
+
+    private func prepareGroups(_ settings: Settings, camera: AVCaptureDevice) -> Bool {
+        guard settings.cameraId == camera.uniqueID, settings.stepEv == Self.evStep else {
+            finish(error: "相机曝光能力已变化，请重新读取相机能力")
+            return false
+        }
+        let countRange = 1...Self.maxPhotos
+        guard countRange.contains(settings.zeroCount) else {
+            finish(error: "每档拍摄张数须为 1–10 张")
+            return false
+        }
+        groups = [Group(bias: 0, targetCount: settings.zeroCount)]
+        if !bracket { return true }
+
+        let range = Self.limits(for: camera)
+        guard let negative = settings.negativeStep, let positive = settings.positiveStep,
+              negative < 0, negative >= range.min, positive > 0, positive <= range.max else {
+            finish(error: "曝光补偿超出相机范围，请重新读取相机能力并选择档位")
+            return false
+        }
+        guard let negativeCount = settings.negativeCount, let positiveCount = settings.positiveCount,
+              countRange.contains(negativeCount), countRange.contains(positiveCount) else {
+            finish(error: "每档拍摄张数须为 1–10 张")
+            return false
+        }
+        groups.append(Group(bias: Float(negative) * Self.evStep, targetCount: negativeCount))
+        groups.append(Group(bias: Float(positive) * Self.evStep, targetCount: positiveCount))
+        return true
+    }
+
+    private func startGroup() {
+        guard !finished, let camera = device else { return }
+        guard groups.indices.contains(groupIndex) else {
+            finish(response: ["groups": groups.map(\.payload), "elapsedMs": Int(Date().timeIntervalSince(started) * 1000)])
+            return
+        }
+        groupAttempts = 0
+        let index = groupIndex
+        let bias = groups[index].bias
+        updateCaptureStatus("正在稳定 \(bias) EV 曝光")
+        guard camera.isExposureModeSupported(.continuousAutoExposure) else {
+            // The only valid group on a camera without compensation is the baseline.
+            captureGroupPhoto()
+            return
+        }
+        do {
+            try camera.lockForConfiguration()
+            camera.exposureMode = .continuousAutoExposure
+            let deadline = ProcessInfo.processInfo.systemUptime + 2.5
+            camera.setExposureTargetBias(bias) { [weak self] _ in
+                self?.queue.async { [weak self] in self?.waitForGroupExposure(index, until: deadline) }
+            }
+            camera.unlockForConfiguration()
+            queue.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                guard let self = self, self.isWaitingForGroup(index) else { return }
+                self.advanceGroup(issue: "曝光未能稳定")
+            }
+        } catch {
+            advanceGroup(issue: "无法设置曝光补偿")
+        }
+    }
+
+    private func isWaitingForGroup(_ index: Int) -> Bool {
+        !finished && groupIndex == index && groupAttempts == 0
+    }
+
+    private func waitForGroupExposure(_ index: Int, until deadline: TimeInterval) {
+        guard isWaitingForGroup(index), let camera = device else { return }
+        if camera.isAdjustingExposure || abs(camera.exposureTargetBias - groups[index].bias) > 0.05 {
+            if ProcessInfo.processInfo.systemUptime >= deadline {
+                advanceGroup(issue: "曝光未能稳定")
+            } else {
+                queue.asyncAfter(deadline: .now() + 0.075) { [weak self] in
+                    self?.waitForGroupExposure(index, until: deadline)
+                }
+            }
+            return
+        }
+        if camera.isExposureModeSupported(.locked), (try? camera.lockForConfiguration()) != nil {
+            camera.exposureMode = .locked
+            camera.unlockForConfiguration()
+        }
+        captureGroupPhoto()
+    }
+
+    private func captureGroupPhoto() {
+        let group = groups[groupIndex]
+        groupAttempts += 1
+        shotSaved = false
+        shotBias = device?.exposureTargetBias
+        updateCaptureStatus("\(group.bias) EV · 连拍 \(groupAttempts)/\(group.targetCount)")
+        capture([group.bias])
+    }
+
+    private func advanceGroup(issue: String? = nil) {
+        if let issue = issue { recordGroupIssue(issue) }
+        groupIndex += 1
+        queue.async { [weak self] in self?.startGroup() }
+    }
+
+    private func recordGroupIssue(_ issue: String) {
+        if !groups[groupIndex].issues.contains(issue) { groups[groupIndex].issues.append(issue) }
+    }
+
+    private func updateCaptureStatus(_ message: String) {
+        DispatchQueue.main.async { [weak self] in self?.location.text = message }
+    }
+
+    private static func boundedJPEG(_ bytes: Data) -> Data? {
+        guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
+              let width = props[kCGImagePropertyPixelWidth as String] as? Double,
+              let height = props[kCGImagePropertyPixelHeight as String] as? Double,
+              width > 0, height > 0 else { return nil }
+        if width * height <= maxPixels { return bytes }
+        let maxSide = Int((max(width, height) * sqrt(maxPixels / (width * height))).rounded(.down))
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxSide
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              let buffer = CFDataCreateMutable(nil, 0),
+              let destination = CGImageDestinationCreateWithData(buffer, "public.jpeg" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.95] as CFDictionary)
+        return CGImageDestinationFinalize(destination) ? buffer as Data : nil
     }
 
     private func capture(_ biases: [Float]) {
@@ -331,7 +529,16 @@ public final class IOSStripCamera: UIViewController, AVCapturePhotoCaptureDelega
         output.capturePhoto(with: settings, delegate: self)
         queue.asyncAfter(deadline: .now() + 8) {
             guard !self.finished, self.captureID == id else { return }
-            self.completeCapture()
+            if self.configuredSettings != nil {
+                self.recordGroupIssue("拍照超时")
+                for index in self.groups.indices where index > self.groupIndex {
+                    self.groups[index].issues.append("相机会话超时，未采集")
+                }
+                self.groupIndex = self.groups.count
+                self.startGroup()
+            } else {
+                self.completeCapture()
+            }
         }
     }
 
@@ -344,17 +551,32 @@ public final class IOSStripCamera: UIViewController, AVCapturePhotoCaptureDelega
             let reportedBias = (photo.bracketSettings as? AVCaptureAutoExposureBracketedStillImageSettings)?.exposureTargetBias
             let requestedBias = self.requestedBiases.indices.contains(sequence - 1)
                 ? self.requestedBiases[sequence - 1] : 0
-            let ev = reportedBias ?? requestedBias
-            guard self.seenBiases.insert(ev).inserted else { return }
+            let configured = self.configuredSettings != nil
+            let ev = configured ? self.shotBias : (reportedBias ?? requestedBias)
+            if configured {
+                guard !self.shotSaved else { return }
+            } else if let ev = ev {
+                guard self.seenBiases.insert(ev).inserted else { return }
+            }
+            guard let jpeg = configured ? Self.boundedJPEG(data) : data else {
+                self.recordGroupIssue("照片尺寸处理失败")
+                return
+            }
             let path = FileManager.default.temporaryDirectory.appendingPathComponent("strip-" + UUID().uuidString + ".jpg")
             do {
-                try data.write(to: path, options: .atomic)
-                var entry: [String: Any] = ["ev": ev, "path": path.path]
+                try jpeg.write(to: path, options: .atomic)
+                var entry: [String: Any] = ["path": path.path]
+                if let ev = ev { entry["ev"] = ev }
                 if let duration = exif[kCGImagePropertyExifExposureTime as String] { entry["exposureSeconds"] = duration }
                 if let iso = (exif[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first { entry["iso"] = iso }
-                self.photos.append(entry)
+                if configured {
+                    self.groups[self.groupIndex].photos.append(entry)
+                    self.shotSaved = true
+                } else {
+                    self.photos.append(entry)
+                }
             } catch {
-                self.seenBiases.remove(ev)
+                if !configured, let ev = ev { self.seenBiases.remove(ev) }
                 IOSStripCamera.discardPhoto(path.path)
             }
         }
@@ -363,7 +585,15 @@ public final class IOSStripCamera: UIViewController, AVCapturePhotoCaptureDelega
     public func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor settings: AVCaptureResolvedPhotoSettings, error: Error?) {
         queue.async {
             guard !self.finished, settings.uniqueID == self.captureID else { return }
-            if self.photos.isEmpty && self.requestedBiases.count > 1 {
+            self.captureID = nil
+            if self.configuredSettings != nil {
+                if error != nil || !self.shotSaved { self.recordGroupIssue("本次拍照未收到有效照片") }
+                if self.groupAttempts < self.groups[self.groupIndex].targetCount {
+                    self.captureGroupPhoto()
+                } else {
+                    self.advanceGroup()
+                }
+            } else if self.photos.isEmpty && self.requestedBiases.count > 1 {
                 self.usedFallback = true
                 self.capture([0])
             } else {
@@ -400,7 +630,8 @@ public final class IOSStripCamera: UIViewController, AVCapturePhotoCaptureDelega
         captureID = nil
         if session.isRunning { session.stopRunning() }
         if response["error"] != nil {
-            photos.compactMap { $0["path"] as? String }.forEach { IOSStripCamera.discardPhoto($0) }
+            (photos + groups.flatMap(\.photos)).compactMap { $0["path"] as? String }
+                .forEach { IOSStripCamera.discardPhoto($0) }
         }
         DispatchQueue.main.async {
             self.countdownTimer?.invalidate()

@@ -22,7 +22,7 @@ targets:
       properties:
         CFBundleDisplayName: Strip Camera Smoke
         CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "2"
+        CFBundleVersion: "3"
         NSCameraUsageDescription: 用于测试试纸单拍和包围曝光
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
