@@ -17,7 +17,7 @@ targets:
     info:
       path: .generated/Info.plist
       properties:
-        CFBundleDisplayName: 试纸相机测试
+        CFBundleDisplayName: Strip Camera Smoke
         CFBundleShortVersionString: "1.0"
         CFBundleVersion: "1"
         NSCameraUsageDescription: 用于测试试纸单拍和包围曝光
