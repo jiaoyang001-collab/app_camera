@@ -72,6 +72,14 @@ public final class IOSStripCamera: UIViewController, AVCapturePhotoCaptureDelega
     private var captureID: Int64?
     private var usedFallback = false
     private let viewport = UIView()
+    private let livePreview = IOSStripPreview()
+    private let videoOutput = AVCaptureVideoDataOutput()
+    private let overlay = IOSStripOverlay()
+    private let location = UILabel()
+    private let countdown = UILabel()
+    private var countdownTimer: Timer?
+    private var deadline: TimeInterval = 0
+    private var lastDetectionTime: TimeInterval = 0
     private let shutter = UIButton(type: .system)
     private let hint = UILabel()
 
@@ -83,46 +91,79 @@ public final class IOSStripCamera: UIViewController, AVCapturePhotoCaptureDelega
 
     required init?(coder: NSCoder) { return nil }
 
-    public override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .portrait }
+    public override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscapeRight }
+    public override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .landscapeRight }
+    public override var prefersStatusBarHidden: Bool { true }
 
     public override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
-        let guide = UIView()
-        guide.layer.borderWidth = 2
-        guide.layer.cornerRadius = 12
-        guide.layer.borderColor = UIColor(red: 0.46, green: 0.93, blue: 0.72, alpha: 1).cgColor
-        viewport.addSubview(guide)
-        guide.translatesAutoresizingMaskIntoConstraints = false
-        hint.text = "将试纸和比色卡放入框内，保持手机稳定"
+        viewport.clipsToBounds = true
+        overlay.backgroundColor = .clear
+        overlay.isOpaque = false
+        overlay.isUserInteractionEnabled = false
+        overlay.contentMode = .redraw
+        overlay.frame = viewport.bounds
+        overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        viewport.addSubview(overlay)
+
+        hint.text = "请让试纸、6 个定位色块和上下色带完整入镜"
         hint.textColor = .white
-        hint.textAlignment = .center
         hint.numberOfLines = 0
-        shutter.setTitle(bracket ? "拍摄曝光序列" : "拍摄 0 EV", for: .normal)
+        hint.font = .systemFont(ofSize: 14)
+        location.text = "正在打开相机"
+        location.textColor = .systemTeal
+        location.numberOfLines = 0
+        location.font = .systemFont(ofSize: 14)
+        countdown.text = "倒计时  60s"
+        countdown.textColor = .white
+        countdown.textAlignment = .center
+        countdown.font = .monospacedDigitSystemFont(ofSize: 23, weight: .medium)
+        countdown.accessibilityIdentifier = "capture-countdown"
+
+        let cancel = UIButton(type: .system)
+        for (button, title) in [(cancel, "取消"), (shutter, "立即拍照")] {
+            button.setTitle(title, for: .normal)
+            button.setTitleColor(.white, for: .normal)
+            button.setTitleColor(.lightGray, for: .disabled)
+            button.backgroundColor = .darkGray
+            button.layer.cornerRadius = 4
+            button.heightAnchor.constraint(equalToConstant: 40).isActive = true
+        }
         shutter.isEnabled = false
         shutter.addTarget(self, action: #selector(takePhoto), for: .touchUpInside)
-        let cancel = UIButton(type: .system)
-        cancel.setTitle("取消", for: .normal)
         cancel.addTarget(self, action: #selector(cancelCapture), for: .touchUpInside)
-        let buttons = UIStackView(arrangedSubviews: [cancel, shutter])
-        buttons.distribution = .fillEqually
-        let stack = UIStackView(arrangedSubviews: [viewport, hint, buttons])
-        stack.axis = .vertical
-        stack.spacing = 12
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(stack)
+        let panel = UIStackView(arrangedSubviews: [hint, location, countdown, cancel, shutter])
+        panel.axis = .vertical
+        panel.spacing = 8
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        viewport.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(viewport)
+        view.addSubview(panel)
         let safe = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: safe.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -8),
-            stack.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
-            buttons.heightAnchor.constraint(equalToConstant: 48),
-            guide.leadingAnchor.constraint(equalTo: viewport.leadingAnchor, constant: 18),
-            guide.trailingAnchor.constraint(equalTo: viewport.trailingAnchor, constant: -18),
-            guide.centerYAnchor.constraint(equalTo: viewport.centerYAnchor),
-            guide.heightAnchor.constraint(equalToConstant: 120),
+            viewport.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 8),
+            viewport.topAnchor.constraint(equalTo: safe.topAnchor, constant: 4),
+            viewport.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -4),
+            viewport.trailingAnchor.constraint(equalTo: panel.leadingAnchor, constant: -12),
+            panel.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -10),
+            panel.widthAnchor.constraint(equalTo: safe.widthAnchor, multiplier: 0.24),
+            panel.centerYAnchor.constraint(equalTo: safe.centerYAnchor)
         ])
+
+        livePreview.onDetection = { [weak self] detection in
+            guard let self = self, self.shutter.isEnabled else { return }
+            self.lastDetectionTime = ProcessInfo.processInfo.systemUptime
+            self.overlay.detection = detection
+            switch detection.status {
+            case "ok": self.location.text = "已定位，请保持手机稳定"
+            case "degraded": self.location.text = "已定位，请检查反光、阴影和试纸位置"
+            default: self.location.text = "正在定位，请保持比色卡完整入镜"
+            }
+        }
+        livePreview.onUnavailable = { [weak self] in
+            self?.location.text = "定位资源无法加载，可手动拍照"
+        }
 
         NotificationCenter.default.addObserver(
             self, selector: #selector(backgrounded), name: UIApplication.didEnterBackgroundNotification, object: nil)
@@ -145,6 +186,35 @@ public final class IOSStripCamera: UIViewController, AVCapturePhotoCaptureDelega
 
     deinit { NotificationCenter.default.removeObserver(self) }
 
+    public override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        if #available(iOS 16.0, *) {
+            setNeedsUpdateOfSupportedInterfaceOrientations()
+            view.window?.windowScene?.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight))
+        }
+    }
+
+    private func startCountdown(hasPreview: Bool) {
+        location.text = hasPreview ? "正在定位" : "实时定位不可用，可手动拍照"
+        shutter.isEnabled = true
+        deadline = ProcessInfo.processInfo.systemUptime + 60
+        countdownTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            self?.updateCountdown()
+        }
+        updateCountdown()
+    }
+
+    private func updateCountdown() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let remaining = max(0, Int(ceil(deadline - now)))
+        countdown.text = "倒计时  \(remaining)s"
+        if overlay.detection != nil && now - lastDetectionTime > 1.2 {
+            overlay.detection = nil
+            location.text = "正在定位，请保持比色卡完整入镜"
+        }
+        if remaining == 0 { takePhoto() }
+    }
+
     public override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         previewLayer?.frame = viewport.bounds
@@ -166,36 +236,54 @@ public final class IOSStripCamera: UIViewController, AVCapturePhotoCaptureDelega
         }
         session.addInput(input)
         session.addOutput(output)
+        let hasPreview = session.canAddOutput(videoOutput)
+        if hasPreview {
+            videoOutput.alwaysDiscardsLateVideoFrames = true
+            videoOutput.setSampleBufferDelegate(livePreview, queue: livePreview.queue)
+            session.addOutput(videoOutput)
+            if let connection = videoOutput.connection(with: .video), connection.isVideoOrientationSupported {
+                connection.videoOrientation = .landscapeRight
+            }
+        }
         if let connection = output.connection(with: .video), connection.isVideoOrientationSupported {
-            connection.videoOrientation = .portrait
+            connection.videoOrientation = .landscapeRight
         }
         session.commitConfiguration()
         guard output.availablePhotoCodecTypes.contains(.jpeg) else {
             finish(error: "相机无法输出 JPEG")
             return
         }
+        if (try? back.lockForConfiguration()) != nil {
+            if back.isFocusPointOfInterestSupported { back.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5) }
+            if back.isFocusModeSupported(.continuousAutoFocus) { back.focusMode = .continuousAutoFocus }
+            back.unlockForConfiguration()
+        }
         device = back
         let layer = AVCaptureVideoPreviewLayer(session: session)
-        layer.videoGravity = .resizeAspectFill
+        layer.videoGravity = .resizeAspect
         DispatchQueue.main.async {
             self.viewport.layer.insertSublayer(layer, at: 0)
             self.previewLayer = layer
             layer.frame = self.viewport.bounds
             if let connection = layer.connection, connection.isVideoOrientationSupported {
-                connection.videoOrientation = .portrait
+                connection.videoOrientation = .landscapeRight
             }
         }
         session.startRunning()
         if session.isRunning {
-            DispatchQueue.main.async { self.shutter.isEnabled = true }
+            DispatchQueue.main.async { self.startCountdown(hasPreview: hasPreview) }
         } else {
             finish(error: "相机未能启动")
         }
     }
 
     @objc private func takePhoto() {
+        guard shutter.isEnabled else { return }
         shutter.isEnabled = false
-        hint.text = "正在拍摄，请保持稳定"
+        countdownTimer?.invalidate()
+        countdownTimer = nil
+        overlay.detection = nil
+        location.text = "正在拍摄，请保持稳定"
         queue.async {
             self.started = Date()
             self.waitForMetering()
@@ -315,7 +403,15 @@ public final class IOSStripCamera: UIViewController, AVCapturePhotoCaptureDelega
             photos.compactMap { $0["path"] as? String }.forEach { IOSStripCamera.discardPhoto($0) }
         }
         DispatchQueue.main.async {
+            self.countdownTimer?.invalidate()
+            self.countdownTimer = nil
+            self.shutter.isEnabled = false
+            let window = self.view.window
             self.dismiss(animated: true) {
+                if #available(iOS 16.0, *) {
+                    window?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+                    window?.windowScene?.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait))
+                }
                 IOSStripCamera.active = nil
                 self.callback(IOSStripCamera.encode(response))
             }
